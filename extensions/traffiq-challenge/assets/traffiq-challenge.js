@@ -2,6 +2,8 @@
   if (window.__TRAFFIQ_CHALLENGE_INITIALIZED__) return;
   window.__TRAFFIQ_CHALLENGE_INITIALIZED__ = true;
 
+  var origFetch = (typeof window.fetch === "function") ? window.fetch.bind(window) : null;
+
   var KEY = "tq_challenge_verified";
   var BLOCKED_KEY = "tq_session_blocked";
   var PROD_URL = "https://traffiq-smoky.vercel.app";
@@ -213,7 +215,7 @@
       (isTest ? "&test_challenge=1" : "") +
       "&_t=" + Date.now();
 
-    currentStatusPromise = fetch(q, {
+    currentStatusPromise = (origFetch || fetch)(q, {
       method: "GET",
       mode: "cors"
     })
@@ -359,8 +361,8 @@
       var body = JSON.stringify(payload);
 
       // Primary transport: fetch with keepalive & CORS
-      if (typeof fetch === "function") {
-        fetch(targetUrl, {
+      if (origFetch) {
+        origFetch(targetUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: body,
@@ -629,41 +631,39 @@
   }, true);
 
   // Intercept fetch API calls ONLY when challenge or block is required
-  var origFetch = window.fetch;
-  window.fetch = function () {
-    var args = arguments, raw = args[0];
-    var url = typeof raw === "string" ? raw : (raw && typeof raw.url === "string" ? raw.url : "");
-    var isCartUrl = url && (
-      url.indexOf("/cart/add") !== -1 ||
-      url.indexOf("/cart/update") !== -1 ||
-      url.indexOf("/cart/change") !== -1 ||
-      url.indexOf("/checkout") !== -1
-    );
+  if (origFetch) {
+    window.fetch = function () {
+      var args = arguments, raw = args[0];
+      var url = typeof raw === "string" ? raw : (raw && typeof raw.url === "string" ? raw.url : "");
+      var isCartUrl = !!(url && (
+        url.indexOf("/cart/add") !== -1 ||
+        url.indexOf("/cart/update") !== -1 ||
+        url.indexOf("/cart/change") !== -1 ||
+        url.indexOf("/checkout") !== -1
+      ));
 
-    if (url && (url.indexOf("/cart/add") !== -1 || url.indexOf("/cart/add.js") !== -1) && !isCurrentlyBlocked()) {
-      reportStorefrontEvent("product_added_to_cart", extractCartProductDetails(document));
-    }
+      // Normal safe shoppers, verified sessions, design mode, and resuming actions bypass immediately
+      if (!isCartUrl || isDesignMode || isResumingAction || isSessionVerified()) {
+        return origFetch.apply(window, args);
+      }
 
-    if (!isCartUrl || isDesignMode || isResumingAction) {
-      return origFetch.apply(this, args);
-    }
-
-    if (isCurrentlyBlocked()) {
-      console.log("[Traffiq Protection] 🛑 Blocked fetch request for restricted session:", url);
-      showModal();
-      return Promise.reject(new Error("Traffiq: Action blocked by security policy"));
-    }
-
-    if (activeProtectionMode === "CHALLENGE" && isArmed && !isSessionVerified()) {
-      console.log("[Traffiq Protection] Intercepted fetch for challenge verification:", url);
-      return new Promise(function (res, rej) {
-        pending = { type: "fetch", args: args, res: res, rej: rej, orig: origFetch };
+      if (isCurrentlyBlocked()) {
+        console.log("[Traffiq Protection] 🛑 Blocked fetch request for restricted session:", url);
         showModal();
-      });
-    }
+        return Promise.reject(new Error("Traffiq: Action blocked by security policy"));
+      }
 
-    return origFetch.apply(this, args);
-  };
+      if (activeProtectionMode === "CHALLENGE" && isArmed) {
+        console.log("[Traffiq Protection] Intercepted fetch for challenge verification:", url);
+        return new Promise(function (res, rej) {
+          pending = { type: "fetch", args: args, res: res, rej: rej, orig: origFetch };
+          showModal();
+        });
+      }
+
+      return origFetch.apply(window, args);
+    };
+  }
 
   // Intercept XMLHttpRequest calls ONLY when challenge or block is required
   var origOpen = XMLHttpRequest.prototype.open;
@@ -673,21 +673,18 @@
     return origOpen.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function () {
-    if (isDesignMode || isResumingAction) {
+    if (isDesignMode || isResumingAction || isSessionVerified()) {
       return origSend.apply(this, arguments);
     }
     var url = this._tq_url || "";
     var isCartUrl = url && (url.indexOf("/cart/add") !== -1 || url.indexOf("/checkout") !== -1);
     if (isCartUrl) {
-      if (url.indexOf("/cart/add") !== -1 && !isCurrentlyBlocked()) {
-        reportStorefrontEvent("product_added_to_cart", extractCartProductDetails(document));
-      }
       if (isCurrentlyBlocked()) {
         console.log("[Traffiq Protection] 🛑 Blocked XHR request for restricted session:", url);
         showModal();
         return;
       }
-      if (activeProtectionMode === "CHALLENGE" && isArmed && !isSessionVerified()) {
+      if (activeProtectionMode === "CHALLENGE" && isArmed) {
         showModal();
         return;
       }
@@ -893,7 +890,7 @@
       txt.style.opacity = "1";
       var cid = getCid();
       var sid = getSid();
-      fetch(appUrl + "/api/protection/verify-challenge?shop=" + encodeURIComponent(shop), {
+      (origFetch || fetch)(appUrl + "/api/protection/verify-challenge?shop=" + encodeURIComponent(shop), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1000,7 +997,7 @@
     var btn = p.el || (form && form.querySelector('button[name="add"], [type="submit"], .product-form__submit'));
     var details = p.productDetails || extractCartProductDetails(form || btn);
 
-    var handledByTheme = false;
+    var handled = false;
     if (form) {
       try {
         var submitEvt;
@@ -1010,19 +1007,25 @@
           submitEvt = new Event("submit", { bubbles: true, cancelable: true });
         }
         submitEvt.__tq_bypass = true;
-        handledByTheme = !form.dispatchEvent(submitEvt);
+        var prevented = !form.dispatchEvent(submitEvt);
+        if (prevented) {
+          // Theme AJAX submit listener intercepted and started request
+          handled = true;
+        }
       } catch (e) { void e; }
     }
 
-    if (!handledByTheme && btn && btn.dispatchEvent) {
+    if (!handled && btn) {
       try {
         var clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true, view: window });
         clickEvt.__tq_bypass = true;
         btn.dispatchEvent(clickEvt);
+        if (btn.click) btn.click();
+        handled = true;
       } catch (e) { void e; }
     }
 
-    if (!handledByTheme) {
+    if (!handled) {
       if (form) {
         try {
           var formData = new FormData(form);
@@ -1030,7 +1033,7 @@
             formData.set("id", details.variantId);
           }
           var variantId = formData.get("id");
-          if (variantId) {
+          if (variantId && origFetch) {
             origFetch("/cart/add.js", {
               method: "POST",
               body: formData,
@@ -1059,7 +1062,7 @@
           }
         } catch (e) { void e; }
         form.submit();
-      } else if (details.variantId) {
+      } else if (details.variantId && origFetch) {
         origFetch("/cart/add.js", {
           method: "POST",
           headers: { "Content-Type": "application/json", "Accept": "application/json" },
@@ -1076,11 +1079,12 @@
     var btn = p.el;
     var details = p.productDetails || extractCartProductDetails(form || btn);
 
-    if (btn && btn.dispatchEvent) {
+    if (btn) {
       try {
         var clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true, view: window });
         clickEvt.__tq_bypass = true;
         btn.dispatchEvent(clickEvt);
+        if (btn.click) btn.click();
       } catch (e) { void e; }
     }
 
@@ -1090,24 +1094,43 @@
       if (idInput && idInput.value) variantId = idInput.value;
     }
 
-    if (variantId) {
-      var qty = details.quantity || 1;
-      setTimeout(function () {
-        if (window.location.pathname.indexOf("/checkouts") === -1 && window.location.pathname.indexOf("/checkout") === -1) {
+    // Safety fallback: if Shopify Dynamic Checkout does not redirect within 500ms
+    setTimeout(function () {
+      if (window.location.pathname.indexOf("/checkouts") === -1 && window.location.pathname.indexOf("/checkout") === -1) {
+        if (variantId) {
+          var qty = details.quantity || 1;
           window.location.href = "/cart/" + encodeURIComponent(variantId) + ":" + encodeURIComponent(qty);
+        } else {
+          window.location.href = "/checkout";
         }
-      }, 350);
-    } else {
-      window.location.href = "/checkout";
-    }
+      }
+    }, 500);
   }
 
   function resumeCheckout(p) {
-    if (p.el && p.el.tagName === "A" && p.el.href) {
-      window.location.href = p.el.href;
-    } else {
-      window.location.href = "/checkout";
+    if (p.el) {
+      if (p.el.tagName === "A" && p.el.href) {
+        window.location.href = p.el.href;
+        return;
+      }
+      try {
+        var clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true, view: window });
+        clickEvt.__tq_bypass = true;
+        p.el.dispatchEvent(clickEvt);
+        if (p.el.click) p.el.click();
+      } catch (e) { void e; }
     }
+    if (p.form) {
+      try {
+        p.form.submit();
+        return;
+      } catch (e) { void e; }
+    }
+    setTimeout(function () {
+      if (window.location.pathname.indexOf("/checkouts") === -1 && window.location.pathname.indexOf("/checkout") === -1) {
+        window.location.href = "/checkout";
+      }
+    }, 400);
   }
 
   function resumeFormSubmit(form) {
@@ -1131,10 +1154,15 @@
   function resumeClick(el) {
     if (el.tagName === "A" && el.href) {
       window.location.href = el.href;
-    } else if (el.click) {
-      var clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true, view: window });
-      clickEvt.__tq_bypass = true;
-      el.dispatchEvent(clickEvt);
+    } else {
+      try {
+        var clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true, view: window });
+        clickEvt.__tq_bypass = true;
+        el.dispatchEvent(clickEvt);
+      } catch (e) { void e; }
+      if (el.click) {
+        el.click();
+      }
     }
   }
 })();
